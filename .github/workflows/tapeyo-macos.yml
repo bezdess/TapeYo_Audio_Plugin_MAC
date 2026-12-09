@@ -1,0 +1,100 @@
+name: TapeYo macOS DMG
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/tapeyo-macos.yml'
+      - 'TapeYo-0.6.4-source.zip'
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build universal VST3 and AU
+        run: |
+          set -euo pipefail
+          echo '583baa4c219af23a2630cb841dc483a02a065217902d1d631b193821de68e1d3  TapeYo-0.6.4-source.zip' | shasum -a 256 -c
+          python3 -m zipfile -e TapeYo-0.6.4-source.zip .
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def edit(filename, old, new):
+              path = Path("Sources") / filename
+              data = path.read_bytes()
+              assert data.count(old) == 1, (filename, old)
+              path.write_bytes(data.replace(old, new))
+
+          edit("CMakeLists.txt", b"FORMATS VST3 Standalone", b"FORMATS VST3 AU Standalone")
+          # Changing either tape choice can update other parameters.
+          for suffix in (b'"Micro Cassette"},2', b'"III"},0'):
+              edit("Source/Parameters.cpp", suffix,
+                   suffix + b",juce::AudioParameterChoiceAttributes().withMeta(true)")
+          PY
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          cmake -S Sources -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAPEYO_PLUGIN=ON \
+            "-DCMAKE_OSX_SYSROOT=$sdk" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' -DCMAKE_CXX_FLAGS=-ffp-contract=off
+          cmake --build build --parallel 3 --target TapeYo_VST3 TapeYo_AU tapeyo_dsp_tests tapeyo_frozen_tests tapeyo_effects_check tapeyo_plugin_tests tapeyo_bump_tests tapeyo_micro_tests tapeyo_eq_tests tapeyo_latency_tests
+      - name: Run DSP, latency and state tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Check architectures and signatures
+        run: |
+          set -euo pipefail
+          base=build/TapeYo_artefacts/Release
+          manifest="$base/VST3/TapeYo.vst3/Contents/Resources/moduleinfo.json"
+          grep -F '"CID": "ABCDEF019182FAEB476C6E6B5470596F"' "$manifest"
+          grep -F '"CID": "ABCDEF011234ABCD476C6E6B5470596F"' "$manifest"
+          for plugin in "$base/VST3/TapeYo.vst3" "$base/AU/TapeYo.component"; do
+            exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plugin/Contents/Info.plist")
+            lipo "$plugin/Contents/MacOS/$exe" -verify_arch arm64 x86_64
+            codesign --force --sign - "$plugin"
+            codesign --verify --strict "$plugin"
+          done
+      - name: Validate VST3 with pluginval
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip -o "$RUNNER_TEMP/pluginval.zip"
+          ditto -x -k "$RUNNER_TEMP/pluginval.zip" "$RUNNER_TEMP/pluginval"
+          "$RUNNER_TEMP/pluginval/pluginval.app/Contents/MacOS/pluginval" --strictness-level 10 --validate-in-process --validate "$PWD/build/TapeYo_artefacts/Release/VST3/TapeYo.vst3"
+      - name: Register and validate AU with auval
+        run: |
+          set -euo pipefail
+          au="build/TapeYo_artefacts/Release/AU/TapeYo.component"
+          plist="$au/Contents/Info.plist"
+          type=$(/usr/libexec/PlistBuddy -c 'Print AudioComponents:0:type' "$plist")
+          subtype=$(/usr/libexec/PlistBuddy -c 'Print AudioComponents:0:subtype' "$plist")
+          manufacturer=$(/usr/libexec/PlistBuddy -c 'Print AudioComponents:0:manufacturer' "$plist")
+          echo "Registering AU: $type $subtype $manufacturer"
+          sudo mkdir -p /Library/Audio/Plug-Ins/Components
+          sudo ditto "$au" "/Library/Audio/Plug-Ins/Components/TapeYo.component"
+          killall AudioComponentRegistrar 2>/dev/null || true
+          for attempt in 1 2 3 4 5 6; do
+            listing="$(auval -a)"
+            if awk -v t="$type" -v s="$subtype" -v m="$manufacturer" '$1==t && $2==s && $3==m { found=1; print } END { exit !found }' <<< "$listing"; then
+              break
+            fi
+            sleep 2
+          done
+          auval -v "$type" "$subtype" "$manufacturer"
+      - name: Package and verify DMG
+        run: |
+          set -euo pipefail
+          base=build/TapeYo_artefacts/Release
+          mkdir -p payload/Library/Audio/Plug-Ins/{VST3,Components} disk
+          ditto "$base/VST3/TapeYo.vst3" "payload/Library/Audio/Plug-Ins/VST3/TapeYo.vst3"
+          ditto "$base/AU/TapeYo.component" "payload/Library/Audio/Plug-Ins/Components/TapeYo.component"
+          codesign --verify --strict "payload/Library/Audio/Plug-Ins/VST3/TapeYo.vst3"
+          codesign --verify --strict "payload/Library/Audio/Plug-Ins/Components/TapeYo.component"
+          pkgbuild --root payload --identifier audio.glinki.tapeyo.installer --version 0.6.4 --install-location / "disk/Install TapeYo.pkg"
+          hdiutil create -volname "TapeYo" -srcfolder disk -format UDZO TapeYo-0.6.4-macOS.dmg
+          hdiutil verify TapeYo-0.6.4-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TapeYo-0.6.4-macOS
+          path: TapeYo-0.6.4-macOS.dmg
+          if-no-files-found: error
